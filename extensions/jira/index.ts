@@ -468,7 +468,7 @@ export default function (pi: ExtensionAPI) {
 		if (!ctx.hasUI) throw new Error("/jira-create requires the interactive UI.");
 		const summary = await ctx.ui.input("Summary", "Task summary");
 		const description = await ctx.ui.editor("Description", "");
-		const epicKey = await ctx.ui.input("Epic key", "MRA-2210");
+		const epicKey = await ctx.ui.input("Epic key", "'KEY'-123");
 		if (!summary || description == null) throw new Error("Summary and description are required.");
 		pi.sendMessage({ customType: "jira", content: await createTicket({ summary, description, epicKey: epicKey || undefined }, ctx.signal), display: true });
 	} });
