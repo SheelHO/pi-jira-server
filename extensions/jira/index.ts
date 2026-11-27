@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-type JiraConfig = { baseUrl: string; token: string; authType?: "bearer" | "basic"; apiVersion?: "2" | "3"; projectKey?: string };
+type JiraConfig = { baseUrl: string; token: string; authType?: "bearer" | "basic"; apiVersion?: "2" | "3"; projectKey?: string; epicLinkField?: string };
 type JiraIssue = { key: string; self?: string; fields?: Record<string, any> };
 type Transition = { id: string; name: string; to?: { name?: string } };
 type JiraUser = { name?: string; key?: string; displayName?: string; emailAddress?: string };
@@ -81,7 +81,8 @@ async function jira<T>(path: string, init: RequestInit = {}, signal?: AbortSigna
 		signal,
 	});
 	if (!response.ok) throw new Error(`Jira ${response.status} ${response.statusText}: ${(await response.text()).slice(0, 500)}`);
-	return response.status === 204 ? (undefined as T) : ((await response.json()) as T);
+	const body = await response.text();
+	return body ? JSON.parse(body) as T : undefined as T;
 }
 
 async function fetchIssue(key: string, fields = DEFAULT_FIELDS, signal?: AbortSignal): Promise<JiraIssue> {
@@ -252,6 +253,67 @@ function findPerson(input?: string): JiraUser | undefined {
 		?? people.find((u) => [u.name, u.key, u.emailAddress, u.displayName].some((v) => v?.toLowerCase().includes(q)));
 }
 
+async function setEpic(key: string, epicKey: string, signal?: AbortSignal): Promise<string> {
+	const issueKey = keyOf(key);
+	const target = keyOf(epicKey);
+	const [issue, epic, config] = await Promise.all([
+		fetchIssue(issueKey, ["issuetype"], signal),
+		fetchIssue(target, ["issuetype"], signal),
+		readConfig(),
+	]);
+	if (text(epic.fields?.issuetype) !== "Epic") throw new Error(`${target} is not an epic`);
+	if (text(issue.fields?.issuetype) === "Sub-task") throw new Error("Sub-tasks cannot be assigned directly to an epic");
+	const field = config.epicLinkField || "customfield_10006";
+	const current = await fetchIssue(issueKey, [field], signal);
+	if (current.fields?.[field] === target) return `${issueKey}: already in ${target}`;
+	await jira<void>(`/issue/${encodeURIComponent(issueKey)}`, { method: "PUT", body: JSON.stringify({ fields: { [field]: target } }) }, signal);
+	const updated = await fetchIssue(issueKey, [field], signal);
+	if (updated.fields?.[field] !== target) throw new Error(`${issueKey}: epic update not confirmed`);
+	delete tickets[issueKey];
+	await saveHermesMemory();
+	return `${issueKey}: assigned to epic ${target}`;
+}
+
+async function linkTicket(key: string, linkedKey: string, signal?: AbortSignal): Promise<string> {
+	const source = keyOf(key);
+	const target = keyOf(linkedKey);
+	if (source === target) throw new Error("Cannot link an issue to itself");
+	const issue = await fetchIssue(source, ["issuelinks"], signal);
+	if ((issue.fields?.issuelinks ?? []).some((link: any) => (link.outwardIssue?.key ?? link.inwardIssue?.key) === target)) return `${source}: already linked to ${target}`;
+	await fetchIssue(target, ["summary"], signal);
+	const types = await jira<{ issueLinkTypes: Array<{ name: string; inward: string; outward: string }> }>("/issueLinkType", {}, signal);
+	const type = types.issueLinkTypes.find((t) => [t.name, t.inward, t.outward].some((s) => s.toLowerCase() === "relates to"));
+	if (!type) throw new Error('Jira has no "relates to" issue link type');
+	await jira<void>("/issueLink", { method: "POST", body: JSON.stringify({ type: { name: type.name }, inwardIssue: { key: target }, outwardIssue: { key: source } }) }, signal);
+	const updated = await fetchIssue(source, ["issuelinks"], signal);
+	if (!(updated.fields?.issuelinks ?? []).some((link: any) => (link.outwardIssue?.key ?? link.inwardIssue?.key) === target)) throw new Error(`${source}: link to ${target} not confirmed`);
+	delete tickets[source];
+	delete tickets[target];
+	await saveHermesMemory();
+	return `${source}: linked to ${target} (${type.name})`;
+}
+
+async function updateDescription(key: string, description: string, signal?: AbortSignal): Promise<string> {
+	await jira<void>(`/issue/${encodeURIComponent(keyOf(key))}`, { method: "PUT", body: JSON.stringify({ fields: { description } }) }, signal);
+	const issue = await fetchIssue(key, ["summary"], signal);
+	return `${issue.key}: description updated`;
+}
+
+async function createTicket(input: { projectKey?: string; summary: string; description: string; issueType?: string; epicKey?: string }, signal?: AbortSignal): Promise<string> {
+	const project = input.projectKey?.trim().toUpperCase() || defaultProject;
+	if (!project) throw new Error("A Jira project is required. Set projectKey in jira.json or provide projectKey.");
+	const config = await readConfig();
+	const fields: Record<string, any> = {
+		project: { key: project },
+		summary: input.summary,
+		description: input.description,
+		issuetype: { name: input.issueType || "Task" },
+	};
+	if (input.epicKey) fields[config.epicLinkField || "customfield_10006"] = input.epicKey;
+	const issue = await jira<JiraIssue>("/issue", { method: "POST", body: JSON.stringify({ fields }) }, signal);
+	return `${issue.key}: created`;
+}
+
 async function assignTicket(key: string, person?: string, signal?: AbortSignal): Promise<string> {
 	let account = person?.trim();
 	if (!account) {
@@ -359,6 +421,10 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({ name: "jira_epic_tree", label: "Jira Tree", description: "Create a tree of an epic or a ticket with linked epics.", parameters: Type.Object({ epicKey: Type.String() }), async execute(_id, p, signal) { return textResult(await ticketTree(p.epicKey, signal)); } });
 	pi.registerTool({ name: "jira_transition_ticket", label: "Jira Transition", description: "Move a Jira ticket to a target status. Optionally assign it to a person after transition.", parameters: Type.Object({ issueKey: Type.String(), status: Type.String(), person: Type.Optional(Type.String()) }), async execute(_id, p, signal) { const out = [await markTicket(p.issueKey, p.status, signal)]; if (p.person) out.push(await assignTicket(p.issueKey, p.person, signal)); return textResult(out.join("\n")); } });
 	pi.registerTool({ name: "jira_assign_ticket", label: "Jira Assign", description: "Assign a Jira ticket to yourself or another project person.", parameters: Type.Object({ issueKey: Type.String(), person: Type.Optional(Type.String()) }), async execute(_id, p, signal) { return textResult(await assignTicket(p.issueKey, p.person, signal)); } });
+	pi.registerTool({ name: "jira_set_epic", label: "Jira Epic", description: "Assign an existing Jira issue to an epic (Epic Link). Verifies the update and does nothing if already assigned.", parameters: Type.Object({ issueKey: Type.String(), epicKey: Type.String() }), async execute(_id, p, signal) { return textResult(await setEpic(p.issueKey, p.epicKey, signal)); } });
+	pi.registerTool({ name: "jira_link_ticket", label: "Jira Link", description: "Create a 'relates to' link between existing Jira issues. Does nothing if already linked and verifies the result.", parameters: Type.Object({ issueKey: Type.String(), linkedIssueKey: Type.String() }), async execute(_id, p, signal) { return textResult(await linkTicket(p.issueKey, p.linkedIssueKey, signal)); } });
+	pi.registerTool({ name: "jira_update_ticket", label: "Jira Update", description: "Update a Jira ticket description.", parameters: Type.Object({ issueKey: Type.String(), description: Type.String() }), async execute(_id, p, signal) { return textResult(await updateDescription(p.issueKey, p.description, signal)); } });
+	pi.registerTool({ name: "jira_create_ticket", label: "Jira Create", description: "Create a Jira issue, optionally linked to an epic.", parameters: Type.Object({ projectKey: Type.Optional(Type.String()), summary: Type.String(), description: Type.String(), issueType: Type.Optional(Type.String()), epicKey: Type.Optional(Type.String()) }), async execute(_id, p, signal) { return textResult(await createTicket(p, signal)); } });
 	pi.registerTool({ name: "jira_project_people", label: "Jira People", description: "List direct people saved in local pi-hermes-memory. Run jira_update_workflow to refresh from Jira.", parameters: Type.Object({ projectKey: Type.Optional(Type.String()) }), async execute(_id, _p) { const users = projectPeople(); return textResult(users.length ? users.map((u) => `${u.displayName ?? userId(u)} (${userId(u)})`).join("\n") : `No people in local pi-hermes-memory yet. Run jira_update_workflow or /jira-update to refresh.`, { users, memoryPath: HERMES_MEMORY_PATH }); } });
 	pi.registerTool({ name: "jira_update_workflow", label: "Jira Workflow Update", description: "Refresh Jira workflow transitions and direct project people, then save them in local pi-hermes-memory.", parameters: Type.Object({ projectKey: Type.Optional(Type.String()) }), async execute(_id, p, signal) { return textResult(await refreshAll(p.projectKey ?? defaultProject, signal)); } });
 
@@ -381,6 +447,31 @@ export default function (pi: ExtensionAPI) {
 		pi.sendMessage({ customType: "jira", content: output, display: true });
 	} });
 
+	pi.registerCommand("jira-set-epic", { description: "Assign an issue to an epic: /jira-set-epic ABC-123 ABC-456", handler: async (args, ctx) => {
+		const [key, epic, extra] = args.trim().split(/\s+/);
+		if (!key || !epic || extra) throw new Error("Usage: /jira-set-epic <issue> <epic>");
+		pi.sendMessage({ customType: "jira", content: await setEpic(key, epic, ctx.signal), display: true });
+	} });
+	pi.registerCommand("jira-link", { description: "Link two issues with 'relates to': /jira-link ABC-123 ABC-456", handler: async (args, ctx) => {
+		const [key, linked, extra] = args.trim().split(/\s+/);
+		if (!key || !linked || extra) throw new Error("Usage: /jira-link <issue> <linked issue>");
+		pi.sendMessage({ customType: "jira", content: await linkTicket(key, linked, ctx.signal), display: true });
+	} });
+	pi.registerCommand("jira-update-ticket", { description: "Update a Jira description: /jira-update-ticket ABC-1234", handler: async (args, ctx) => {
+		const key = args.trim() || (ctx.hasUI ? await ctx.ui.input("Jira issue key", "ABC-1234") : undefined);
+		if (!key) throw new Error("An issue key is required.");
+		const description = ctx.hasUI ? await ctx.ui.editor("Description", "") : undefined;
+		if (description == null) throw new Error("A description is required.");
+		pi.sendMessage({ customType: "jira", content: await updateDescription(key, description, ctx.signal), display: true });
+	} });
+	pi.registerCommand("jira-create", { description: "Create a Jira issue under an epic: /jira-create", handler: async (_args, ctx) => {
+		if (!ctx.hasUI) throw new Error("/jira-create requires the interactive UI.");
+		const summary = await ctx.ui.input("Summary", "Task summary");
+		const description = await ctx.ui.editor("Description", "");
+		const epicKey = await ctx.ui.input("Epic key", "MRA-2210");
+		if (!summary || description == null) throw new Error("Summary and description are required.");
+		pi.sendMessage({ customType: "jira", content: await createTicket({ summary, description, epicKey: epicKey || undefined }, ctx.signal), display: true });
+	} });
 	pi.registerCommand("jira-assign", { description: "Assign Jira ticket to yourself or a project person: /jira-assign ABC-1234 [matthew.copas]", getArgumentCompletions: assignCompletions, handler: async (args, ctx) => {
 		const [key, ...personParts] = args.trim().split(/\s+/);
 		if (!key) throw new Error("Usage: /jira-assign ABC-1234 [person]");

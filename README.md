@@ -83,6 +83,10 @@ Run `/jira-update` when workflow or people data needs refreshing.
 /jira-transition <ticket> In Progress <person>
 /jira-assign <ticket>
 /jira-assign <ticket> <person>
+/jira-set-epic <ticket> <epic>
+/jira-link <ticket> <related-ticket>
+/jira-update-ticket <ticket>
+/jira-create
 /jira-people
 /jira-update
 ```
@@ -96,6 +100,10 @@ Run `/jira-update` when workflow or people data needs refreshing.
 - `jira_epic_tree`
 - `jira_transition_ticket`
 - `jira_assign_ticket`
+- `jira_set_epic`
+- `jira_link_ticket`
+- `jira_update_ticket`
+- `jira_create_ticket`
 - `jira_project_people`
 - `jira_update_workflow`
 
@@ -108,6 +116,8 @@ Run `/jira-update` when workflow or people data needs refreshing.
 - List clickable Jira attachment URLs.
 - Transition a ticket to a target Jira status.
 - Assign a ticket to yourself or a locally remembered direct project member.
+- Place an existing issue in an epic (Epic Link; defaults to `customfield_10006`, configurable via `epicLinkField`).
+- Link two issues using Jira's “relates to” link type; existing links are not duplicated.
 - Save workflow statuses and direct project-role people for autocomplete.
 - Avoid expanding huge Jira groups when listing project people.
 
